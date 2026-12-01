@@ -15,6 +15,8 @@ Environment, per provider NAME in GROQ / GEMINI / OMNIROUTE:
 from __future__ import annotations
 
 import json
+import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -28,6 +30,31 @@ BAD_KEY = {401, 403}
 UNLIMITED_RPM = 10**9
 DAILY_QUOTA_WAIT = 3600.0   # per-day quota spent / bad key: retry hourly, not every cooldown
 MAX_MINUTE_WAIT = 120.0
+OPEN_TIMEOUT = 5.0          # max wait to connect + receive response headers, per key
+OPEN_BUDGET = 15.0          # max total time spent opening, across all keys
+STREAM_TIMEOUT = 45.0       # max gap between chunks once the answer is streaming
+SLOW_OPEN_COOLDOWN = 30.0   # rest a key this long after it failed to open in time
+
+
+def _float(env, name: str, default: float) -> float:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be greater than 0")
+    return value
+
+
+def _set_read_timeout(response, seconds: float) -> None:
+    """Widen the socket timeout once headers arrived, so slow-but-alive streams survive."""
+    try:
+        response.fp.raw._sock.settimeout(seconds)
+    except AttributeError:  # not a plain socket-backed response (tests, wrappers)
+        pass
 
 
 def _int(env, name: str, default: int) -> int:
@@ -62,7 +89,9 @@ def build_provider(provider: str, model: str, keys, *, base_url: str = "", cache
     if not configs:
         raise ValueError(f"No API keys configured for {provider}")
     pool = KeyPool(provider, configs, cache=cache, cooldown=cooldown)
-    return HostedProvider(provider, model, base_url=base_url, pool=pool)
+    return HostedProvider(provider, model, base_url=base_url, pool=pool,
+                          open_timeout=_float(os.environ, "LLM_OPEN_TIMEOUT", OPEN_TIMEOUT),
+                          open_budget=_float(os.environ, "LLM_OPEN_BUDGET", OPEN_BUDGET))
 
 
 def rejection_wait(error: HTTPError) -> float | None:
@@ -115,7 +144,10 @@ def sse_data(response):
 
 class HostedProvider:
     def __init__(self, provider: str, model: str, api_key: str = "", base_url: str = "",
-                 pool: KeyPool | None = None):
+                 pool: KeyPool | None = None, open_timeout: float = OPEN_TIMEOUT,
+                 open_budget: float = OPEN_BUDGET):
+        self.open_timeout = open_timeout
+        self.open_budget = open_budget
         if provider not in PROVIDERS:
             raise ValueError("LLM_PROVIDER must be groq, gemini, or omniroute")
         self.provider = provider
@@ -143,19 +175,33 @@ class HostedProvider:
                                  {"role": "user", "content": message}]}
             auth = lambda key: {"Authorization": f"Bearer {key}"}
         payload = json.dumps(body).encode()
+        deadline = time.monotonic() + self.open_budget
+        last_error: Exception | None = None
         for cfg in self.pool.acquire():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             request = Request(url, data=payload, method="POST",
                               headers={"Content-Type": "application/json", **auth(cfg.key)})
             try:
-                return urlopen(request, timeout=45)
+                # Only connecting / waiting for response headers is capped here; the
+                # answer body then streams under the longer STREAM_TIMEOUT.
+                response = urlopen(request, timeout=min(self.open_timeout, remaining))
+                _set_read_timeout(response, STREAM_TIMEOUT)
+                return response
             except HTTPError as error:
                 if error.code in RETRYABLE or error.code in BAD_KEY:
                     wait = rejection_wait(error)
                     self.pool.penalize(cfg, wait)
+                    last_error = error
                     continue  # fall back to the next key
                 raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from error
-            except (URLError, TimeoutError) as error:
-                raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from error
+            except (URLError, TimeoutError, OSError) as error:
+                # Slow or unreachable: rest this key briefly and try the next one.
+                self.pool.penalize(cfg, SLOW_OPEN_COOLDOWN)
+                last_error = error
+        if isinstance(last_error, (URLError, TimeoutError, OSError)) and not isinstance(last_error, HTTPError):
+            raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from last_error
         raise ChatError(503, "model_busy", "The model is busy. Please retry in a minute.")
 
     def chunks(self, response):

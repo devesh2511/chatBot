@@ -1,4 +1,16 @@
-"""Streaming adapters for Groq, Gemini, and OmniRoute."""
+"""Streaming adapters for Groq, Gemini, and OmniRoute, with multi-key rate limiting.
+
+Consumers should not touch keys or limits: read the keys with `load_provider_keys`
+(env) and get a ready provider from `build_provider`. The returned object exposes
+only `open_stream` / `chunks`; key rotation, per-key RPM budgets and fallback
+happen inside.
+
+Environment, per provider NAME in GROQ / GEMINI / OMNIROUTE:
+  NAME_API_KEYS=keyA@15,keyB@30,keyC   ordered keys (priority first), key@rpm
+  NAME_DEFAULT_RPM=15                  RPM for keys listed without @rpm
+                                       (falls back to LLM_DEFAULT_RPM, then 15)
+  NAME_API_KEY=key  [NAME_RPM=15]      single-key form (unthrottled without NAME_RPM)
+"""
 
 from __future__ import annotations
 
@@ -8,6 +20,82 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from .core import ChatError
+from .keypool import DEFAULT_RPM, KeyConfig, KeyPool, parse_keys
+
+PROVIDERS = ("groq", "gemini", "omniroute")
+RETRYABLE = {429, 500, 502, 503, 504}
+BAD_KEY = {401, 403}
+UNLIMITED_RPM = 10**9
+DAILY_QUOTA_WAIT = 3600.0   # per-day quota spent / bad key: retry hourly, not every cooldown
+MAX_MINUTE_WAIT = 120.0
+
+
+def _int(env, name: str, default: int) -> int:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
+
+
+def load_provider_keys(provider: str, env) -> tuple[KeyConfig, ...]:
+    """Read this provider's ordered API keys and per-key RPM limits from `env`."""
+    if provider not in PROVIDERS:
+        raise ValueError("LLM_PROVIDER must be groq, gemini, or omniroute")
+    name = provider.upper()
+    default = _int(env, f"{name}_DEFAULT_RPM", _int(env, "LLM_DEFAULT_RPM", DEFAULT_RPM))
+    spec = (env.get(f"{name}_API_KEYS") or "").strip()
+    if spec:
+        return parse_keys(spec, default)
+    single = (env.get(f"{name}_API_KEY") or "").strip()
+    if not single:
+        return ()
+    return (KeyConfig(single, _int(env, f"{name}_RPM", UNLIMITED_RPM)),)
+
+
+def build_provider(provider: str, model: str, keys, *, base_url: str = "", cache=None,
+                   cooldown: float = 30.0) -> "HostedProvider":
+    """The one entry point consumers need: keys (KeyConfig or (key, rpm)) in, provider out."""
+    configs = [k if isinstance(k, KeyConfig) else KeyConfig(*k) for k in keys]
+    if not configs:
+        raise ValueError(f"No API keys configured for {provider}")
+    pool = KeyPool(provider, configs, cache=cache, cooldown=cooldown)
+    return HostedProvider(provider, model, base_url=base_url, pool=pool)
+
+
+def rejection_wait(error: HTTPError) -> float | None:
+    """Seconds to rest a key after an HTTP error, or None to use the pool default.
+
+    Reads Retry-After, then Gemini's google.rpc.RetryInfo body. A per-day quota
+    failure ignores the (misleadingly short) retryDelay and rests the key longer.
+    """
+    if error.code in BAD_KEY:
+        return DAILY_QUOTA_WAIT
+    after = error.headers.get("Retry-After") if error.headers else None
+    try:
+        if after:
+            return float(after)
+    except ValueError:
+        pass
+    try:
+        details = json.loads(error.read(65536) or b"{}").get("error", {}).get("details") or []
+    except (ValueError, OSError, AttributeError):
+        return None
+    delay = None
+    for item in details if isinstance(details, list) else []:
+        kind = str(item.get("@type", "")) if isinstance(item, dict) else ""
+        if kind.endswith("QuotaFailure"):
+            for violation in item.get("violations") or []:
+                if "perday" in str(violation.get("quotaId", "")).lower().replace("_", ""):
+                    return DAILY_QUOTA_WAIT
+        elif kind.endswith("RetryInfo"):
+            try:
+                delay = min(float(str(item.get("retryDelay", "")).rstrip("s")), MAX_MINUTE_WAIT)
+            except ValueError:
+                pass
+    return delay
 
 
 def sse_data(response):
@@ -26,12 +114,13 @@ def sse_data(response):
 
 
 class HostedProvider:
-    def __init__(self, provider: str, model: str, api_key: str, base_url: str = ""):
-        if provider not in {"groq", "gemini", "omniroute"}:
+    def __init__(self, provider: str, model: str, api_key: str = "", base_url: str = "",
+                 pool: KeyPool | None = None):
+        if provider not in PROVIDERS:
             raise ValueError("LLM_PROVIDER must be groq, gemini, or omniroute")
         self.provider = provider
         self.model = model
-        self.api_key = api_key
+        self.pool = pool or KeyPool(provider, [KeyConfig(api_key, UNLIMITED_RPM)])
         self.base_url = base_url.rstrip("/")
 
     def open_stream(self, prompt: str, history: list[dict], message: str):
@@ -44,7 +133,7 @@ class HostedProvider:
             body = {"systemInstruction": {"parts": [{"text": prompt}]},
                     "contents": contents,
                     "generationConfig": {"temperature": 0.3, "maxOutputTokens": 1200}}
-            headers = {"x-goog-api-key": self.api_key}
+            auth = lambda key: {"x-goog-api-key": key}
         else:
             url = ("https://api.groq.com/openai/v1/chat/completions" if self.provider == "groq"
                    else f"{self.base_url}/chat/completions")
@@ -52,13 +141,22 @@ class HostedProvider:
                     "max_tokens": 1200,
                     "messages": [{"role": "system", "content": prompt}, *history,
                                  {"role": "user", "content": message}]}
-            headers = {"Authorization": f"Bearer {self.api_key}"}
-        request = Request(url, data=json.dumps(body).encode(), method="POST",
-                          headers={"Content-Type": "application/json", **headers})
-        try:
-            return urlopen(request, timeout=45)
-        except (HTTPError, URLError, TimeoutError) as error:
-            raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from error
+            auth = lambda key: {"Authorization": f"Bearer {key}"}
+        payload = json.dumps(body).encode()
+        for cfg in self.pool.acquire():
+            request = Request(url, data=payload, method="POST",
+                              headers={"Content-Type": "application/json", **auth(cfg.key)})
+            try:
+                return urlopen(request, timeout=45)
+            except HTTPError as error:
+                if error.code in RETRYABLE or error.code in BAD_KEY:
+                    wait = rejection_wait(error)
+                    self.pool.penalize(cfg, wait)
+                    continue  # fall back to the next key
+                raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from error
+            except (URLError, TimeoutError) as error:
+                raise ChatError(502, "model_unavailable", "The model is unavailable. Please retry.") from error
+        raise ChatError(503, "model_busy", "The model is busy. Please retry in a minute.")
 
     def chunks(self, response):
         emitted = False

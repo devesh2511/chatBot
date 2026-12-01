@@ -16,7 +16,7 @@ from .core import (ChatError, context_key, daily_key, get_session_cookie, needs_
                    normalize_context, profile_missing, rate_key, system_prompt,
                    validate_message)
 from .integrations import CareerApi, MemoryCache, TavilySearch, UpstashCache
-from .providers import HostedProvider
+from .providers import UNLIMITED_RPM, build_provider, load_provider_keys
 
 
 LOG = logging.getLogger("chatbot")
@@ -39,14 +39,17 @@ class Config:
     llm_api_key: str
     omniroute_base_url: str
     tavily_api_key: str
+    # Ordered (key, rpm) pairs for the active provider (see providers.load_provider_keys).
+    llm_api_keys: tuple = ()
 
     @classmethod
     def from_env(cls) -> "Config":
         provider = os.getenv("LLM_PROVIDER", "groq").lower()
         if provider not in {"groq", "gemini", "omniroute"}:
             raise ValueError("LLM_PROVIDER must be groq, gemini, or omniroute")
-        key_name = {"groq": "GROQ_API_KEY", "gemini": "GEMINI_API_KEY",
-                    "omniroute": "OMNIROUTE_API_KEY"}[provider]
+        llm_keys = load_provider_keys(provider, os.environ)
+        if not llm_keys:
+            raise ValueError(f"Missing {provider.upper()}_API_KEY or {provider.upper()}_API_KEYS")
         def required(name):
             value = os.getenv(name, "").strip()
             if not value:
@@ -71,7 +74,9 @@ class Config:
             redis_url=redis_url,
             redis_token=redis_token,
             hmac_secret=secret, llm_provider=provider,
-            llm_model=required("LLM_MODEL"), llm_api_key=required(key_name),
+            llm_model=required("LLM_MODEL"),
+            llm_api_key=llm_keys[0].key,
+            llm_api_keys=tuple((k.key, k.rpm) for k in llm_keys),
             omniroute_base_url=base,
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
         )
@@ -100,8 +105,10 @@ class ChatService:
         self.search = search if search is not None else (
             TavilySearch(config.tavily_api_key) if config.tavily_api_key else None
         )
-        self.provider = provider or HostedProvider(config.llm_provider, config.llm_model,
-                                                    config.llm_api_key, config.omniroute_base_url)
+        self.provider = provider or build_provider(
+            config.llm_provider, config.llm_model,
+            config.llm_api_keys or ((config.llm_api_key, UNLIMITED_RPM),),
+            base_url=config.omniroute_base_url, cache=self.cache)
         self._pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="chat-io")
 
     def _timed(self, timings: dict, name: str, fn, *args):
